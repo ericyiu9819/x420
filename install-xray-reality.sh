@@ -259,6 +259,10 @@ cat >"$stage/config.json" <<EOF
       "streamSettings": {
         "network": "raw",
         "security": "reality",
+        "sockopt": {
+          "tcpKeepAliveIdle": 30,
+          "tcpKeepAliveInterval": 15
+        },
         "realitySettings": {
           "show": false,
           "target": "$REALITY_HOST:443",
