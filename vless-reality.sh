@@ -18,7 +18,7 @@ usage() {
   sudo bash vless-reality.sh --optimize         在现有 VPS 上独立应用同一调优策略
   sudo bash vless-reality.sh --restore-tcp      仅撤销本脚本的 TCP 调整
   sudo bash vless-reality.sh --verify           校验文件、服务及本机代理链路
-  sudo bash vless-reality.sh --link             显示已保存的敏感链接
+  sudo bash vless-reality.sh --link             显示敏感链接，节点名为公网入口 IP
   sudo bash vless-reality.sh --rollback         备份凭据并撤销本脚本创建的服务
 
 预检和首次部署可追加
@@ -365,6 +365,11 @@ def keypair():
     require(priv and pub and priv[1] != pub[1], "无法读取当前版本的 REALITY 密钥对。")
     return priv[1], pub[1]
 
+def name_by_ip(link):
+    # NAT 使用客户端连接的公网地址。IPv6 名称不带方括号。
+    parts = urlsplit(link)
+    return parts._replace(fragment=str(parse_ip(parts.hostname))).geturl()
+
 def build_config(bind, public, port, name, addr):
     private, password = keypair()
     identity = str(uuid.uuid4())
@@ -383,8 +388,8 @@ def build_config(bind, public, port, name, addr):
               "outbounds": [{"protocol": "freedom"}]}
     query = urlencode({"encryption": "none", "security": "reality", "type": "tcp", "flow": FLOW,
                        "sni": name, "fp": "chrome", "pbk": password, "sid": sid})
-    link = "vless://{}@{}:{}?{}#VLESS-REALITY-Vision".format(identity, endpoint(public), port, query)
-    return config, link
+    link = "vless://{}@{}:{}?{}".format(identity, endpoint(public), port, query)
+    return config, name_by_ip(link)
 
 def test_config(config):
     p = run([str(BIN), "run", "-test", "-format", "json", "-c", "stdin:"],
@@ -1061,7 +1066,8 @@ def main():
         elif action == "--rollback":
             rollback()
         elif action == "--link":
-            print(read_managed()[1])
+            # 旧版节点只在输出时更新名称，保留已校验的原始文件和凭据。
+            print(name_by_ip(read_managed()[1]))
         elif action == "--verify":
             config, link = read_managed()
             checked_service()
