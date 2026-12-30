@@ -1,0 +1,124 @@
+--- a/block/mq-deadline.c
++++ b/block/mq-deadline.c
+@@ -98,6 +98,7 @@
+ 	 */
+ 	int fifo_expire[DD_DIR_COUNT];
+ 	int fifo_batch;
++	int mixed_write_batch;
+ 	int writes_starved;
+ 	int front_merges;
+ 	u32 async_depth;
+@@ -444,9 +445,19 @@
+ 	 * batches are currently reads XOR writes
+ 	 */
+ 	rq = deadline_next_request(dd, per_prio, dd->last_dir);
+-	if (rq && dd->batching < dd->fifo_batch)
+-		/* we have a next request are still entitled to batch */
+-		goto dispatch_request;
++	if (rq && dd->batching < dd->fifo_batch) {
++		int cap = READ_ONCE(dd->mixed_write_batch);
++
++		/*
++		 * Bound a write batch only when a same-class read is
++		 * waiting. Fall through to the normal starvation, expiry
++		 * and zone checks; do not dispatch the read directly.
++		 * Zero preserves the upstream policy.
++		 */
++		if (!cap || dd->last_dir != DD_WRITE || dd->batching < cap ||
++		    list_empty(&per_prio->fifo_list[DD_READ]))
++			goto dispatch_request;
++	}
+ 
+ 	/*
+ 	 * at this point we are not running a batch. select the appropriate
+@@ -710,6 +721,7 @@
+ 	dd->front_merges = 1;
+ 	dd->last_dir = DD_WRITE;
+ 	dd->fifo_batch = fifo_batch;
++	dd->mixed_write_batch = 0;
+ 	dd->prio_aging_expire = prio_aging_expire;
+ 	spin_lock_init(&dd->lock);
+ 	spin_lock_init(&dd->zone_lock);
+@@ -956,6 +968,7 @@
+ SHOW_INT(deadline_front_merges_show, dd->front_merges);
+ SHOW_INT(deadline_async_depth_show, dd->async_depth);
+ SHOW_INT(deadline_fifo_batch_show, dd->fifo_batch);
++SHOW_INT(deadline_mixed_write_batch_show, READ_ONCE(dd->mixed_write_batch));
+ #undef SHOW_INT
+ #undef SHOW_JIFFIES
+ 
+@@ -990,6 +1003,21 @@
+ #undef STORE_INT
+ #undef STORE_JIFFIES
+ 
++static ssize_t deadline_mixed_write_batch_store(struct elevator_queue *e,
++					       const char *page, size_t count)
++{
++	struct deadline_data *dd = e->elevator_data;
++	unsigned int cap;
++	int err = kstrtouint(page, 0, &cap);
++
++	if (err)
++		return err;
++	if (cap > INT_MAX)
++		return -ERANGE;
++	WRITE_ONCE(dd->mixed_write_batch, (int)cap);
++	return count;
++}
++
+ #define DD_ATTR(name) \
+ 	__ATTR(name, 0644, deadline_##name##_show, deadline_##name##_store)
+ 
+@@ -1000,6 +1028,7 @@
+ 	DD_ATTR(front_merges),
+ 	DD_ATTR(async_depth),
+ 	DD_ATTR(fifo_batch),
++	DD_ATTR(mixed_write_batch),
+ 	DD_ATTR(prio_aging_expire),
+ 	__ATTR_NULL
+ };
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -50,6 +50,11 @@
+ #include <net/tcp_states.h>
+ #include <net/tcp.h>
+ 
++/* Allow a same-image A/B comparison without replacing live qdiscs. */
++static bool solo_refill = true;
++module_param(solo_refill, bool, 0644);
++MODULE_PARM_DESC(solo_refill, "Collapse redundant solo FQ credit rotations");
++
+ struct fq_skb_cb {
+ 	u64	        time_to_send;
+ };
+@@ -559,10 +564,26 @@
+ 	f = head->first;
+ 
+ 	if (f->credit <= 0) {
+-		f->credit += q->quantum;
+-		head->first = f->next;
+-		fq_flow_add_tail(&q->old_flows, f);
+-		goto begin;
++		/*
++		 * old_flows is chosen only after new_flows is empty.
++		 * A lone old flow rotates back to itself without advancing
++		 * 'now'. Restore exactly the same strictly positive credit
++		 * after a large GSO packet, without walking the list again.
++		 * Unsigned subtraction also handles INT_MIN. quantum >= 1.
++		 */
++		if (head == &q->old_flows && !f->next &&
++		    READ_ONCE(solo_refill)) {
++			u32 debt = 0U - (u32)f->credit;
++
++			if (debt >= q->quantum)
++				debt %= q->quantum;
++			f->credit = q->quantum - debt;
++		} else {
++			f->credit += q->quantum;
++			head->first = f->next;
++			fq_flow_add_tail(&q->old_flows, f);
++			goto begin;
++		}
+ 	}
+ 
+ 	skb = fq_peek(f);
