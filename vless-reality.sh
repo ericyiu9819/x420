@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # VLESS / XTLS Vision / REALITY，单节点、无面板。请在目标 Linux VPS 上运行。
-# 先执行 bash vless-reality.sh --check。只有 --install 会创建服务并监听 TCP 443。
+# 先执行 bash vless-reality.sh --check。--auto 会部署服务并在兼容的主机上重启。
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
@@ -10,6 +10,9 @@ unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 usage() {
   cat <<'HELP'
 用法
+  sudo bash vless-reality.sh --auto             部署或复用节点，切换 6.1.195-speed，自动重启
+  sudo bash vless-reality.sh --check-kernel     只读检查内核切换条件
+  sudo bash vless-reality.sh --restore-kernel   取消本脚本的内核续启，运行 speed 时重启回 Debian
   bash vless-reality.sh --check                 只读预检，不写系统配置
   sudo bash vless-reality.sh --install          首次部署，默认启用 BBR，优先使用 fq
   sudo bash vless-reality.sh --install --no-optimize  仅部署节点，不调优主机
@@ -20,6 +23,11 @@ usage() {
   sudo bash vless-reality.sh --verify           校验文件、服务及本机代理链路
   sudo bash vless-reality.sh --link             显示敏感链接，节点名为公网入口 IP
   sudo bash vless-reality.sh --rollback         备份凭据并撤销本脚本创建的服务
+
+--auto 仅适用于专用 Debian 12 amd64 KVM、BIOS、GRUB、单块 VirtIO 磁盘、
+ext4 直接分区、VirtIO 网卡、IPv4 默认路由和 ssh.service。需有控制台恢复入口。
+首次部署验证成功后立即重启，SSH 和代理会中断。原内核保留。已运行 speed 不再重启。
+已有本脚本的节点时 --auto 不接受配置参数，不改链接。卸载前请先 --restore-kernel。
 
 预检和首次部署可追加
   --target 域名       只测试指定的 HTTPS 主机，不含协议、端口或路径
@@ -38,9 +46,20 @@ HELP
 }
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 if [[ $# -eq 0 ]]; then set -- --check; fi
+auto_kernel=0
+if [[ $1 == --auto ]]; then
+  (( EUID == 0 )) || fail '--auto 需要 root。'
+  auto_kernel=1
+  if [[ -e /etc/xray-vision/installed.json ]]; then
+    (( $# == 1 )) || fail '已有节点，请直接使用 --auto，不需要再次指定参数。'
+  else
+    set -- --install "${@:2}"
+  fi
+  printf '%s\n' '自动模式会在兼容主机上更换内核并重启，SSH 和代理可能短暂中断。' >&2
+fi
 case "$1" in
   --help|-h) usage; exit 0 ;;
-  --install|--check|--verify|--link|--rollback|--check-tcp|--optimize|--restore-tcp) action=$1 ;;
+  --auto|--check-kernel|--restore-kernel|--install|--check|--verify|--link|--rollback|--check-tcp|--optimize|--restore-tcp) action=$1 ;;
   *) usage >&2; exit 2 ;;
 esac
 [[ $(uname -s) == Linux ]] || fail '请把脚本上传到 Linux VPS，不要在本地 macOS 或 Windows 上部署。'
@@ -65,6 +84,7 @@ if [[ $action == --install || $action == --check ]]; then
   }
   tune=1
   validate_options "${@:2}"
+  (( !auto_kernel || tune )) || fail "自动内核模式不能禁用调优。"
   if [[ $action == --install && $tune == 1 ]]; then
     printf '%s\n' '默认调优会更改整台主机的 TCP 默认设置。仅部署节点请使用 --install --no-optimize。' >&2
   fi
@@ -119,6 +139,7 @@ if [[ $action == --install || $action == --check ]]; then
 fi
 [[ -x /usr/bin/python3 ]] || fail '需要 /usr/bin/python3。'
 # Python 仅使用标准库。隔离当前目录和用户包，凭据不经过 shell 参数或环境变量。
+export X420_AUTO="$auto_kernel"
 exec /usr/bin/python3 -I -B -X utf8 - "$@" <<'PY_MAIN'
 import sys
 if sys.version_info < (3, 8):
@@ -1010,6 +1031,352 @@ def install(opts, bind, public, choices):
         info("非交互环境不打印凭据。请在私密终端使用 sudo bash vless-reality.sh --link。")
     info("未修改防火墙。请核对云安全组、主机防火墙，并从外部客户端实际测试。")
 
+# --auto 是显式授权的重启路径。普通部署不会触碰引导器。
+import shutil
+KVER = "6.1.195-speed"
+KID = "x420-speed-61195"
+KBASE = Path("/boot/x420-speed")
+KMOD = Path("/lib/modules") / KVER
+KUNIT = Path("/etc/systemd/system/x420-speed.service")
+GRUB = Path("/boot/grub")
+CUSTOM = GRUB / "custom.cfg"
+ENTRY = "x420_speed=1"
+KURL = "https://raw.githubusercontent.com/ericyiu9819/x420/5bd535a575d167ac144c54b8a757067f855ff5de/kernel/" + KVER + "/"
+KHASH = {
+    "vmlinuz-"+KVER: "678e104e5c48946b2b8483a47ee261d85efeff318bd3a429b90c2ff662195d67",
+    "config-"+KVER: "4a2d98d24d3400889041bc76f1908be53c3e0de3b5f019c15a5937abfef532f5",
+    "modules.builtin": "ab8b53013b68c3413b7148722f2fcdf74a1a0cd6989f63a93713ac852489e76a",
+    "modules.builtin.modinfo": "378e6f43a9ff4b08c99026070d6fb91dd05181a498631d0a9d9c7e429274c224",
+    "modules.order": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+KUNIT_DATA = b"""[Unit]
+Description=Verify x420 kernel, SSH and proxy before requesting the next boot
+DefaultDependencies=no
+ConditionKernelCommandLine=x420_speed=1
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /boot/x420-speed/guard
+Restart=on-failure
+RestartSec=5
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target
+"""
+
+# 早期启动守护进程不依赖外站。确认 GRUB 消耗了一次性条目后才允许续启。
+KGUARD = r"""#!/bin/bash
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+cd /boot/x420-speed || exit 1
+grep -qw x420_speed=1 /proc/cmdline || exit 0
+healthy() {
+    [[ $(uname -r) == @VER@ ]] || return 1
+    systemctl is-active --quiet ssh.service || return 1
+    systemctl is-active --quiet xray-vision.service || return 1
+    ss -H -lntp 'sport = :@SSH@' | grep -q '"sshd"' || return 1
+    local pid
+    pid=$(systemctl show -p MainPID --value xray-vision.service)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    ss -H -lntp 'sport = :443' | grep -qF "pid=$pid," || return 1
+    ip -4 route show default dev @DEV@ | grep -q '^default ' || return 1
+    [[ $(cat /proc/sys/net/ipv4/tcp_congestion_control) == bbr ]] || return 1
+    [[ $(cat /proc/sys/net/core/default_qdisc) == fq ]] || return 1
+    tc qdisc show dev @DEV@ | grep -q '^qdisc fq '
+}
+for ((i=0; i<120; i++)); do
+    if healthy; then
+        exec 9>/run/x420-speed.lock
+        flock -w 15 9 || exit 1
+        [[ -e keep ]] || exit 0
+        envlist=$(grub-editenv /boot/grub/grubenv list) || exit 1
+        if grep -q '^next_entry=.' <<<"$envlist"; then
+            echo 'A boot selection is already pending. Leaving it unchanged.'
+            exit 0
+        fi
+        sha256sum -c --quiet checksums && grub-script-check /boot/grub/custom.cfg &&
+        grub-reboot @ID@ && grub-editenv /boot/grub/grubenv list | grep -qx next_entry=@ID@ || exit 1
+        sync
+        echo 'x420 speed confirmed. Next boot armed.'
+        exit 0
+    fi
+    sleep 2
+done
+echo 'x420 health check failed. Returning to the distribution kernel.'
+sync
+systemctl --no-block reboot
+"""
+
+def next_kernel():
+    return dict(line.split("=", 1) for line in output("grub-editenv", str(GRUB/"grubenv"),
+                "list").splitlines() if "=" in line).get("next_entry", "")
+
+def grub_menu(fs, part, args):
+    require(re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", fs) and
+            re.fullmatch(r"(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{2})", part),
+            "无法安全识别 ext4 UUID 和 PARTUUID。")
+    # 保留当前机器的命名、控制台和安全参数，拒绝 GRUB 特殊字符。
+    keep = []
+    for arg in args:
+        if arg in ("ro","rw","quiet") or arg.startswith(("BOOT_IMAGE=", "root=", "rootfstype=", "panic=", "oops=")):
+            continue
+        require(re.fullmatch(r"[a-zA-Z0-9_.:/=,+-]+", arg) and
+                not arg.startswith(("init=", "rd.", "resume=", "rootflags=", "systemd.unit=", "proxy_trial=")),
+                "当前引导参数需要人工核对，拒绝自动更换内核。")
+        keep.append(arg)
+    return ('''# x420 managed, one boot only
+if [ "$default" = "@ID@" ]; then
+  set default=0
+  set next_entry=not_cleared
+  if load_env next_entry; then
+    if [ -z "$next_entry" ]; then
+      set default=@ID@
+      set fallback=0
+      menuentry 'Linux @VER@' --id @ID@ {
+        insmod ext2
+        search --no-floppy --fs-uuid --set=root @FS@
+        linux /boot/x420-speed/vmlinuz-@VER@ root=PARTUUID=@PART@ rootfstype=ext4 ro @ARGS@ panic=15 oops=panic x420_speed=1
+      }
+    fi
+  fi
+fi
+'''.replace("@ID@", KID).replace("@VER@", KVER).replace("@FS@", fs)
+        .replace("@PART@", part).replace("@ARGS@", " ".join(keep))).encode()
+
+def speed_grub_check(cfg, release):
+    require(all(s in cfg for s in ('set default="${next_entry}"', 'save_env next_entry',
+            'set default="0"', 'source ${config_directory}/custom.cfg')), "GRUB 不符合 Debian 标准的一次性引导布局。")
+    first = re.search(r"(?ms)^menuentry .*?^}", cfg)
+    require(first and first[0].startswith("menuentry 'Debian GNU/Linux'") and
+            re.search(r"(?m)^\s*linux\s+/boot/vmlinuz-"+re.escape(release)+r"\s", first[0]) and
+            re.search(r"(?m)^\s*initrd\s+[^\n]*/initrd\.img-"+re.escape(release)+r"\s", first[0]),
+            "GRUB 首项必须能启动当前 Debian 内核和 initrd。若刚升级内核，请先正常重启确认。")
+
+def speed_plan():
+    require(platform.machine()=="x86_64" and tcp_is_host() and
+            optional("systemd-detect-virt","--vm") in ("kvm","qemu") and not Path("/sys/firmware/efi").exists(),
+            "speed 自动切换仅支持 x86_64 KVM/QEMU 传统 BIOS 虚拟机。")
+    release = platform.release()
+    osinfo = Path("/etc/os-release").read_text()
+    require(re.search(r'(?m)^ID="?debian"?$', osinfo) and re.search(r'(?m)^VERSION_ID="?12"?$', osinfo)
+            and re.fullmatch(r"6\.1\.0-\d+-(?:cloud-)?amd64",release), "需要 Debian 12 原版 amd64 内核。")
+    require(1 <= (os.cpu_count() or 0) <= 8, "当前镜像最多支持 8 个 vCPU。")
+    for cmd in ("grub-probe","grub-script-check","grub-reboot","grub-editenv","depmod","lsblk","findmnt",
+                "flock","sha256sum","tc","ss","curl","ip","systemctl","blkid"):
+        require(shutil.which(cmd), "缺少工具 "+cmd)
+    require(not exists(Path("/run/reboot-required")), "系统已有待重启变更，请先完成原系统更新。")
+    require(not next_kernel(), "GRUB 已有待启动项，不覆盖。")
+    require(not any(key in tcp_policy() and tcp_read(key)!=val for key,val in DESIRED.items()),
+            "已有 TCP 管理策略与 BBR 或 fq 不兼容，未更换内核。")
+    require(not exists(Path("/boot/proxy-trial")) and not exists(Path("/etc/systemd/system/proxy-trial.service")),
+            "已有独立的内核试启动管理，拒绝覆盖。")
+    require(not exists(CUSTOM) or exists(KBASE/"checksums"), "检测到已有 custom.cfg，不会覆盖。")
+    require(Path("/boot/grub/i386-pc").is_dir() and all(p.is_file() and not p.is_symlink() for p in
+            (GRUB/"grub.cfg", GRUB/"grubenv", Path("/boot/vmlinuz-"+release), Path("/boot/initrd.img-"+release))),
+            "缺少 GRUB BIOS 文件、原内核或 initrd。")
+    cfg = (GRUB/"grub.cfg").read_text()
+    speed_grub_check(cfg, release)
+    run(["grub-script-check",str(GRUB/"grub.cfg")])
+    require((GRUB/"grubenv").stat().st_size==1024 and
+            not output("grub-probe","--target=abstraction",str(GRUB/"grubenv")),
+            "无法确认普通磁盘上的 GRUB 环境块。")
+    root = output("findmnt","-n","-o","MAJ:MIN","-T","/")
+    require(all(output("findmnt","-n","-o","TARGET","-T",p)=="/" for p in
+            ("/boot","/boot/grub","/usr","/lib/modules","/etc")) and
+            output("findmnt","-n","-o","FSTYPE","-T","/")=="ext4", "需要同一 ext4 根卷，不能分离 /boot 或 /usr。")
+    disks = [row.split() for row in output("lsblk","-nr","-o","KNAME,MAJ:MIN,TYPE").splitlines()]
+    parts = [d for d,num,t in disks if num==root and t=="part" and re.fullmatch(r"vda[0-9]+",d)]
+    require(len(parts)==1 and [d for d,num,t in disks if t=="disk"]==["vda"] and
+            Path("/sys/block/vda/device/driver").resolve().name=="virtio_blk",
+            "仅支持单块 VirtIO 磁盘上的直接分区，不支持 LVM、RAID、加密卷、SCSI 或 NVMe。")
+    require(not any(Path(p).exists() for p in ("/var/lib/docker","/var/lib/kubelet","/var/lib/libvirt","/etc/crypttab.d")),
+            "检测到容器、虚拟化或加密配置，精简内核可能破坏现有业务。")
+    info("此内核不提供嵌套 KVM 支持，第三方内核模块也不能直接沿用。")
+    require(shutil.disk_usage("/boot").free >= 96*1024**2, "引导分区空间不足 96 MiB。")
+    devs = {r.get("dev") for r in json.loads(output("ip","-j","-4","route","show","default"))}
+    require(len(devs)==1 and re.fullmatch(r"[a-zA-Z0-9_-]{1,15}",next(iter(devs)) or ""),
+            "未检测到唯一的 IPv4 默认出口。")
+    dev = devs.pop()
+    require(Path("/sys/class/net",dev,"device/driver").resolve().name=="virtio_net", "默认网卡并非 VirtIO。")
+    ssh = {int(m[1]) for line in output("ss","-H","-lntp").splitlines() if '"sshd"' in line
+           for m in [re.search(r":(\d+)$",line.split()[3])] if m}
+    require(len(ssh)==1 and optional("systemctl","is-enabled","ssh.service")=="enabled" and
+            optional("systemctl","is-active","ssh.service")=="active", "无法确认唯一的 SSH 端口或 ssh.service 开机启动。")
+    guard = (KGUARD.replace("@VER@",KVER).replace("@ID@",KID).replace("@DEV@",dev)
+             .replace("@SSH@",str(ssh.pop()))).encode()
+    def disk_id(key):
+        return output("blkid","-s",key,"-o","value","/dev/"+parts[0]).lower()
+    menu = grub_menu(disk_id("UUID"),disk_id("PARTUUID"),Path("/proc/cmdline").read_text().split())
+    run(["grub-script-check"],data=menu)
+    run(["bash","-n"],data=guard)
+    info("speed 预检通过，已核对原内核、引导器、根分区、SSH 和 VirtIO 网卡。")
+    return menu, guard
+
+def speed_files(menu, guard):
+    return {CUSTOM:menu, KUNIT:KUNIT_DATA, KBASE/"guard":guard}
+
+def kernel_digest(files):
+    items = {str(p): hashlib.sha256(b).hexdigest() for p,b in files.items()}
+    for name, digest in KHASH.items():
+        items[str((KMOD if name.startswith("modules.") else KBASE)/name)] = digest
+    return "".join(f"{digest}  {path}\n" for path,digest in items.items()).encode()
+
+def speed_download():
+    data = {}
+    for name, digest in KHASH.items():
+        info("核对 "+name)
+        raw = b""
+        if name != "modules.order":
+            raw = run(CURL+["-fL","--retry","2","--max-time","60","--max-filesize","8388608",KURL+name],
+                      timeout=200).stdout
+        require(hashlib.sha256(raw).hexdigest()==digest, "内核文件摘要不匹配，停止部署。")
+        data[name] = raw
+    return data
+
+def speed_existing(plan):
+    if not exists(KBASE):
+        require(not any(exists(p) for p in (CUSTOM,KMOD,KUNIT)) and
+                not optional("systemctl","show","-p","FragmentPath","--value",KUNIT.name),
+                "发现已有同名文件、模块或服务，拒绝覆盖。")
+        return False
+    check = KBASE/"checksums"
+    require(not KBASE.is_symlink() and not KMOD.is_symlink() and check.is_file() and
+            check.read_bytes()==kernel_digest(speed_files(*plan)), "已有内核状态与本机不匹配，拒绝覆盖。")
+    run(["sha256sum","-c","--quiet",str(check)])
+    return True
+
+def speed_stage(plan, data):
+    files = speed_files(*plan)
+    require(speed_plan()==plan, "引导或网络状态发生变化，未切换内核。")
+    if not speed_existing(plan):
+        require(data and {k:hashlib.sha256(raw).hexdigest() for k,raw in data.items()}==KHASH,
+                "下载文件校验失败，未更换内核。")
+        made = []
+        def put(p,b,mode=0o600):
+            tcp_create(p,b,mode)
+            made.append(p)
+        try:
+            KBASE.mkdir(mode=0o700)
+            made.append(KBASE)
+            for name in ("grub.cfg","grubenv"):
+                put(KBASE/(name+".before"),(GRUB/name).read_bytes())
+            KMOD.mkdir(mode=0o755)
+            made.append(KMOD)
+            KMOD.chmod(0o755)
+            for name, raw in data.items():
+                if name.startswith("modules."):
+                    put(KMOD/name, raw, 0o644)
+                else:
+                    put(KBASE/name, raw)
+            run(["depmod","-a",KVER],timeout=60)
+            for path, raw in files.items():
+                put(path,raw,0o644 if path in (CUSTOM,KUNIT) else 0o600)
+            put(KBASE/"checksums",kernel_digest(files))
+            speed_existing(plan)
+            run(["systemctl","daemon-reload"],timeout=60)
+            require(output("systemctl","show","-p","FragmentPath","--value",KUNIT.name)==str(KUNIT)
+                    and not output("systemctl","show","-p","DropInPaths","--value",KUNIT.name),
+                    "启动保护服务路径或覆盖配置异常。")
+            run(["systemctl","enable",KUNIT.name],timeout=60)
+        except BaseException:
+            if KUNIT in made:
+                with contextlib.suppress(Exception):
+                    run(["systemctl","disable",KUNIT.name])
+            for p in reversed(made):
+                with contextlib.suppress(OSError):
+                    if p==KMOD:
+                        for idx in p.glob("modules.*"):
+                            if idx.is_file() and not idx.is_symlink():
+                                idx.unlink()
+                    p.rmdir() if p in (KBASE,KMOD) else p.unlink()
+            with contextlib.suppress(Exception):
+                run(["systemctl","daemon-reload"])
+            raise
+    require(output("systemctl","is-enabled",KUNIT.name)=="enabled" and
+            output("systemctl","show","-p","FragmentPath","--value",KUNIT.name)==str(KUNIT)
+            and not output("systemctl","show","-p","DropInPaths","--value",KUNIT.name),
+            "启动保护未正常启用，不重启。")
+    run(["grub-script-check",str(CUSTOM)])
+    run(["sha256sum","-c","--quiet",str(KBASE/"checksums")])
+
+def speed_reboot():
+    info("即将重启，SSH 和代理会短暂中断。重连后用 uname -r 检查内核。")
+    os.sync()
+    run(["systemctl","--no-block","reboot"],timeout=30)
+
+def speed_unarm():
+    pending = next_kernel()
+    require(pending in ("",KID), "发现其他待启动项，不改动。")
+    if pending:
+        run(["grub-editenv",str(GRUB/"grubenv"),"unset","next_entry"])
+    require(not next_kernel(), "无法确认取消下次启动，不重启。")
+    if exists(KBASE/"keep"):
+        (KBASE/"keep").unlink()
+
+def speed_switch(plan,data):
+    require(optional("systemctl","is-active",SERVICE)=="active" and
+            optional("systemctl","is-enabled",SERVICE)=="enabled","代理服务未就绪，不切换。")
+    speed_stage(plan,data)
+    require(not next_kernel(), "已有其他引导请求，不改动。")
+    if not exists(KBASE/"keep"):
+        tcp_create(KBASE/"keep",b"",0o600)
+    try:
+        run(["grub-reboot",KID])
+        require(next_kernel()==KID, "未能设置一次性引导。")
+        speed_reboot()
+    except BaseException:
+        speed_unarm()
+        raise
+
+def speed_restore():
+    require((KBASE/"checksums").is_file() and KUNIT.is_file() and KUNIT.read_bytes()==KUNIT_DATA,
+            "没有本脚本管理的内核切换记录。")
+    current = platform.release()==KVER
+    if current:
+        require(ENTRY in Path("/proc/cmdline").read_text().split(),"当前 speed 内核由其他方式管理。")
+    cfg = (GRUB/"grub.cfg").read_text()
+    old = re.search(r"(?m)^\s*linux\s+/boot/vmlinuz-(6\.1\.0-\d+-(?:cloud-)?amd64)\s",cfg)
+    require(old and all(Path("/boot/"+p+old[1]).is_file() for p in ("vmlinuz-","initrd.img-")),
+            "找不到 Debian 回退内核和 initrd，停止。")
+    speed_grub_check(cfg,old[1])
+    run(["grub-script-check",str(GRUB/"grub.cfg")])
+    speed_unarm()
+    info("已取消 speed 续启，保留镜像、备份和 VLESS 配置。")
+    if current:
+        speed_reboot()
+
+def speed_auto(opts, fresh):
+    with open("/run/x420-speed.lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        active = platform.release()==KVER
+        if not active:
+            plan = speed_plan()
+            data = None if speed_existing(plan) else speed_download()
+        if fresh:
+            install(opts,*preflight(opts))
+        else:
+            config,link = read_managed()
+            checked_service()
+            running()
+            test_config(config)
+            self_test(config,link)
+            require(output("systemctl","is-enabled",SERVICE)=="enabled","代理未开启自启动。")
+            info("原节点验证通过，保留配置和链接。")
+        if active:
+            info("已运行 "+KVER+"，不接管原引导设置，不重复重启。")
+            return
+        try:
+            speed_switch(plan,data)
+        except Exception:
+            info("节点已部署，内核切换未完成。用 --verify 验证节点，--auto 可重试。")
+            raise
+
+
 def interrupted(_sig, _frame):
     raise KeyboardInterrupt()
 
@@ -1051,19 +1418,34 @@ def main():
         info("预检通过。没有创建文件、下载核心或修改系统配置。")
         return
     require(os.geteuid() == 0, "此操作需要 root。")
+    if action == "--check-kernel":
+        if platform.release()==KVER:
+            info("已运行 "+KVER+"，无需切换。")
+        else:
+            speed_existing(speed_plan())
+        return
     # /run 仅由管理员写入。锁文件不包含凭据，系统重启时自动清理。
     with open("/run/xray-vision-deploy.lock", "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Problem("已有部署任务运行中。")
-        if action == "--install":
+        if action == "--restore-kernel":
+            with open("/run/x420-speed.lock","a") as guard_lock:
+                fcntl.flock(guard_lock,fcntl.LOCK_EX)
+                speed_restore()
+        elif action == "--auto" or (action=="--install" and os.getenv("X420_AUTO")=="1"):
+            speed_auto(opts,action=="--install")
+        elif action == "--install":
             install(opts, *preflight(opts))
         elif action == "--optimize":
             tcp_optimize(extend=True)
         elif action == "--restore-tcp":
             tcp_restore()
         elif action == "--rollback":
+            require(not exists(KBASE/"keep") and ENTRY not in Path("/proc/cmdline").read_text().split()
+                    and not exists(Path("/boot/proxy-trial/keep")),
+                    "内核启动依赖代理，请先切回原内核再撤销服务。")
             rollback()
         elif action == "--link":
             # 旧版节点只在输出时更新名称，保留已校验的原始文件和凭据。
